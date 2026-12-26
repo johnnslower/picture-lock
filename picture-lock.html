@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Picture lock</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #0b0d12; color: #f5f5f5; max-width: 640px; margin: 0 auto; padding: 20px; }
+  section { background: #1a1d24; border: 1px solid #363636; border-radius: 12px; padding: 16px; margin-bottom: 16px; }
+  textarea { box-sizing: border-box; width: 100%; height: 120px; background: #0b0d12; color: #f5f5f5; border: 1px solid #363636; border-radius: 8px; padding: 8px; }
+  button, a.btn { display: inline-block; margin: 8px 8px 0 0; padding: 8px 14px; border: none; border-radius: 8px; background: #0095f6; color: #fff; font: inherit; cursor: pointer; text-decoration: none; }
+  img { max-width: 100%; margin-top: 12px; display: block; }
+  #status { color: #ff6b6b; min-height: 20px; }
+</style>
+</head>
+<body>
+<h2>Picture lock</h2>
+<section>
+  <label>Your key <input type="password" id="key" autocomplete="off"></label>
+  <p>The same key locks and unlocks. If you lose it, locked pictures cannot be opened.</p>
+</section>
+<div id="status"></div>
+
+<section>
+  <h3>1. Picture to locked text</h3>
+  <input type="file" id="pic" accept="image/*">
+  <textarea id="out" readonly placeholder="The locked text appears here"></textarea>
+  <button id="copy">Copy text</button>
+  <a class="btn" id="saveText" hidden>Save as .txt</a>
+</section>
+
+<section>
+  <h3>2. Locked text back to picture</h3>
+  <label>Open a .txt file <input type="file" id="txtFile" accept=".txt"></label>
+  <textarea id="in" placeholder="…or paste the locked text here"></textarea>
+  <button id="unlock">Show picture</button>
+  <a class="btn" id="savePic" hidden>Save picture</a>
+  <img id="result" alt="">
+</section>
+
+<script>
+// The key is typed by the user and never stored in this file.
+const PREFIX = 'PIC1.';
+
+const $ = (id) => document.getElementById(id);
+const say = (text) => { $('status').textContent = text; };
+
+function toBase64(bytes) {
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+const fromBase64 = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
+
+async function keyFrom(salt, secret) {
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: 100000, hash: 'SHA-256' }, base,
+    { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+
+// text = PIC1. + base64(salt 16 bytes, iv 12 bytes, encrypted picture)
+async function lock(bytes, secret) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await keyFrom(salt, secret), bytes));
+  const all = new Uint8Array(28 + data.length);
+  all.set(salt, 0); all.set(iv, 16); all.set(data, 28);
+  return PREFIX + toBase64(all);
+}
+
+async function unlock(text, secret) {
+  const clean = text.replace(/\s+/g, '');
+  if (!clean.startsWith(PREFIX)) throw new Error('This is not locked picture text.');
+  const all = fromBase64(clean.slice(PREFIX.length));
+  const data = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: all.subarray(16, 28) },
+    await keyFrom(all.subarray(0, 16), secret), all.subarray(28));
+  return new Uint8Array(data);
+}
+
+// The picture type is read from its first bytes
+function kind(b) {
+  if (b[0] === 0xff && b[1] === 0xd8) return ['image/jpeg', 'jpg'];
+  if (b[0] === 0x89 && b[1] === 0x50) return ['image/png', 'png'];
+  if (b[0] === 0x47 && b[1] === 0x49) return ['image/gif', 'gif'];
+  if (b[0] === 0x52 && b[1] === 0x49) return ['image/webp', 'webp'];
+  return ['application/octet-stream', 'bin'];
+}
+
+function offerDownload(link, blob, name) {
+  if (link.href) URL.revokeObjectURL(link.href);
+  link.href = URL.createObjectURL(blob);
+  link.download = name;
+  link.hidden = false;
+  return link.href;
+}
+
+if (typeof document !== 'undefined') {
+  if (!window.crypto || !crypto.subtle) say('Open this file directly from your computer (double-click it).');
+
+  $('pic').onchange = async () => {
+    const file = $('pic').files[0];
+    if (!file) return;
+    say('');
+    if (!$('key').value) { $('pic').value = ''; return say('Type your key first.'); }
+    try {
+      $('out').value = await lock(new Uint8Array(await file.arrayBuffer()), $('key').value.trim());
+      offerDownload($('saveText'), new Blob([$('out').value], { type: 'text/plain' }), file.name + '.txt');
+    } catch (e) { say('Could not lock the picture: ' + e.message); }
+  };
+  $('copy').onclick = () => { $('out').select(); document.execCommand('copy'); };
+  $('txtFile').onchange = async () => {
+    const file = $('txtFile').files[0];
+    if (file) $('in').value = await file.text();
+  };
+  $('unlock').onclick = async () => {
+    say('');
+    $('result').removeAttribute('src');
+    $('savePic').hidden = true;
+    if (!$('key').value) return say('Type your key first.');
+    try {
+      const bytes = await unlock($('in').value, $('key').value.trim());
+      const [type, ext] = kind(bytes);
+      $('result').src = offerDownload($('savePic'), new Blob([bytes], { type }), 'picture.' + ext);
+    } catch (e) {
+      say(e.message && e.message.startsWith('This is') ? e.message : 'Cannot unlock: wrong key, or the text is incomplete.');
+    }
+  };
+}
+</script>
+</body>
+</html>
